@@ -1,22 +1,18 @@
 # src/app.py
-import os
 import logging
+from pathlib import Path
 from typing import List
 
 import joblib
-import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+from src.features import FEATURE_COLUMNS, engineer_features
 
 # ======================================================
 # CONFIG
 # ======================================================
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "../model/model.pkl")
-
-LOW_RISK_THRESHOLD = 0.25
-HIGH_RISK_THRESHOLD = 0.75
+MODEL_PATH = Path(__file__).resolve().parents[1] / "model" / "model.pkl"
 
 # ======================================================
 # LOGGING
@@ -27,22 +23,21 @@ logger = logging.getLogger("credit-risk-api")
 # ======================================================
 # LOAD MODEL
 # ======================================================
-if not os.path.exists(MODEL_PATH):
-    raise FileNotFoundError("Model artifact not found. Train the model first.")
+if not MODEL_PATH.exists():
+    raise FileNotFoundError(f"Model artifact not found: {MODEL_PATH}")
 
 artifact = joblib.load(MODEL_PATH)
 
 pipeline = artifact["pipeline"]
 FEATURES = artifact["features"]
-MODEL_NAME = artifact.get("model_name", "LightGBM-Credit-Risk")
+if FEATURES != FEATURE_COLUMNS:
+    raise ValueError("Model feature schema does not match src.features.FEATURE_COLUMNS")
 
-# ======================================================
-# FEATURE NAME MAP (CRITICAL FIX)
-# ======================================================
-FEATURE_NAME_MAP = {
-    "NumberOfTime30_59DaysPastDueNotWorse": "NumberOfTime30-59DaysPastDueNotWorse",
-    "NumberOfTime60_89DaysPastDueNotWorse": "NumberOfTime60-89DaysPastDueNotWorse",
-}
+MODEL_NAME = artifact.get("model_name", "LightGBM-Credit-Risk")
+LOW_RISK_THRESHOLD = float(artifact.get("low_risk_threshold", 0.25))
+HIGH_RISK_THRESHOLD = float(artifact.get("high_risk_threshold", 0.75))
+if not 0 <= LOW_RISK_THRESHOLD < HIGH_RISK_THRESHOLD <= 1:
+    raise ValueError("Model artifact contains invalid triage thresholds")
 
 # ======================================================
 # FASTAPI APP
@@ -57,25 +52,24 @@ app = FastAPI(
 # INPUT SCHEMA (MINIMAL)
 # ======================================================
 class CreditApplication(BaseModel):
-    age: int
-    MonthlyIncome: float
-    DebtRatio: float
-    RevolvingUtilizationOfUnsecuredLines: float
-    NumberOfOpenCreditLinesAndLoans: int
+    age: int = Field(ge=0)
+    MonthlyIncome: float | None = None
+    DebtRatio: float = Field(ge=0)
+    RevolvingUtilizationOfUnsecuredLines: float = Field(ge=0)
+    NumberOfOpenCreditLinesAndLoans: int = Field(ge=0)
 
     NumberOfTime30_59DaysPastDueNotWorse: int = Field(
-        0, alias="NumberOfTime30-59DaysPastDueNotWorse"
+        0, alias="NumberOfTime30-59DaysPastDueNotWorse", ge=0
     )
     NumberOfTime60_89DaysPastDueNotWorse: int = Field(
-        0, alias="NumberOfTime60-89DaysPastDueNotWorse"
+        0, alias="NumberOfTime60-89DaysPastDueNotWorse", ge=0
     )
-    NumberOfTimes90DaysLate: int = 0
+    NumberOfTimes90DaysLate: int = Field(0, ge=0)
 
-    NumberRealEstateLoansOrLines: int = 0
-    NumberOfDependents: int | None = None
+    NumberRealEstateLoansOrLines: int = Field(0, ge=0)
+    NumberOfDependents: int | None = Field(None, ge=0)
 
-    class Config:
-        populate_by_name = True
+    model_config = ConfigDict(populate_by_name=True)
 
 
 # ======================================================
@@ -93,80 +87,12 @@ class ScoreResponse(BaseModel):
     low_risk_threshold: float
     high_risk_threshold: float
     model_features: int
-    top_features: List[FeatureImportance]
+    top_model_features: List[FeatureImportance]
 
 
-# ======================================================
-# FEATURE ENGINEERING (MATCHES TRAINING)
-# ======================================================
 def build_features(app: CreditApplication) -> pd.DataFrame:
-    df = pd.DataFrame([{
-        "age": app.age,
-        "MonthlyIncome": app.MonthlyIncome,
-        "DebtRatio": app.DebtRatio,
-        "RevolvingUtilizationOfUnsecuredLines": app.RevolvingUtilizationOfUnsecuredLines,
-        "NumberOfOpenCreditLinesAndLoans": app.NumberOfOpenCreditLinesAndLoans,
-        "NumberRealEstateLoansOrLines": app.NumberRealEstateLoansOrLines,
-        "NumberOfDependents": app.NumberOfDependents,
-        "NumberOfTime30_59DaysPastDueNotWorse": app.NumberOfTime30_59DaysPastDueNotWorse,
-        "NumberOfTime60_89DaysPastDueNotWorse": app.NumberOfTime60_89DaysPastDueNotWorse,
-        "NumberOfTimes90DaysLate": app.NumberOfTimes90DaysLate,
-    }])
-
-    # -------- SAFE IMPUTATION --------
-    df["NumberOfDependents"] = (
-        df["NumberOfDependents"]
-        .fillna(0)
-        .infer_objects(copy=False)
-    )
-
-    # -------- FEATURE ENGINEERING --------
-    df["RevolvingUtilizationOfUnsecuredLines"] = df[
-        "RevolvingUtilizationOfUnsecuredLines"
-    ].clip(upper=10)
-
-    df["MonthlyIncome_clipped"] = df["MonthlyIncome"].clip(lower=0)
-    df["MonthlyIncome_log"] = np.log1p(df["MonthlyIncome_clipped"])
-    df["MonthlyIncome_missing"] = df["MonthlyIncome"].isna().astype(int)
-    df["NumberOfDependents_missing"] = df["NumberOfDependents"].isna().astype(int)
-
-    df["num_delinquencies"] = (
-        df["NumberOfTime30_59DaysPastDueNotWorse"]
-        + df["NumberOfTime60_89DaysPastDueNotWorse"]
-        + df["NumberOfTimes90DaysLate"]
-    )
-
-    df["severe_delinquency"] = (df["NumberOfTimes90DaysLate"] > 0).astype(int)
-    df["high_debt_ratio"] = (df["DebtRatio"] > 1).astype(int)
-
-    df["util_x_open_accounts"] = (
-        df["RevolvingUtilizationOfUnsecuredLines"]
-        * df["NumberOfOpenCreditLinesAndLoans"]
-    )
-
-    df["delinq_per_account"] = df["num_delinquencies"] / (
-        df["NumberOfOpenCreditLinesAndLoans"].replace(0, 1)
-    )
-
-    df["debt_to_income"] = df["DebtRatio"] / (df["MonthlyIncome_clipped"] + 1)
-    df["credit_per_account"] = df["MonthlyIncome_clipped"] / (
-        df["NumberOfOpenCreditLinesAndLoans"] + 1
-    )
-
-    df["age_risk"] = pd.cut(
-        df["age"], bins=[0, 25, 35, 50, 65, 100], labels=False
-    )
-
-    # -------- CRITICAL FIX --------
-    df = df.rename(columns=FEATURE_NAME_MAP)
-
-    for col in FEATURES:
-        if col not in df.columns:
-            df[col] = 0.0
-
-    df = df[FEATURES].astype(float)
-
-    return df
+    raw = pd.DataFrame([app.model_dump(by_alias=True)])
+    return engineer_features(raw)
 
 
 # ======================================================
@@ -205,8 +131,8 @@ def score(application: CreditApplication):
             decision_label=label,
             low_risk_threshold=LOW_RISK_THRESHOLD,
             high_risk_threshold=HIGH_RISK_THRESHOLD,
-            model_features=len(FEATURES),
-            top_features=[
+            model_features=len(FEATURE_COLUMNS),
+            top_model_features=[
                 FeatureImportance(feature=f, importance=float(i))
                 for f, i in top_features
             ],
@@ -214,4 +140,4 @@ def score(application: CreditApplication):
 
     except Exception as e:
         logger.exception("Scoring failed")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Model scoring failed") from e
